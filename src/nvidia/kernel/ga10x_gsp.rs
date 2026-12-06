@@ -3018,6 +3018,16 @@ impl Ga10xGsp {
                     self.dump(b"GSP_INIT_DONE reported an error\0");
                     return Err(EIO);
                 }
+                {
+                    let booted_ver = match self.release {
+                        nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => {
+                            &b"580.196.07"[..]
+                        }
+                        _ => &b"580.178.04"[..],
+                    };
+                    let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                    nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+                }
             }
             Err(e) => {
                 self.running = false;
