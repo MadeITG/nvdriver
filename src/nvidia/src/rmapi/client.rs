@@ -308,7 +308,8 @@ impl VersionStore {
         if !self.is_auto_mode() || version.is_empty() {
             return;
         }
-        self.set_configured(version);
+        // Keep the configured firmware preference untouched so later adapter starts do not
+        // inherit another card's fallback; only update the unnegotiated reported version.
         if !self.auto_negotiated.load(Ordering::Acquire) {
             self.set_override(version);
         }
@@ -2360,10 +2361,10 @@ pub(crate) mod tests {
         let n = store.copy_version(&mut buf);
         assert_eq!(&buf[..n], b"580.196.07");
         let cn = store.copy_configured(&mut buf);
-        assert_eq!(&buf[..cn], b"580.196.07");
+        assert_eq!(&buf[..cn], b"580.178.04");
 
-        // Once a client negotiates a version via 0xd2, syncing the booted release updates
-        // configured without clobbering the negotiated reported version.
+        // Once a client negotiates a version via 0xd2, syncing the booted release preserves
+        // both the negotiated reported version and the configured firmware preference.
         let mut req = make_version_ioctl(0, b"580.180.01");
         assert_eq!(store.perform_version_check(&mut req, None, |_| true), 0);
         store.sync_auto_booted(b"580.178.04");

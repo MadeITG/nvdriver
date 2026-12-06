@@ -1319,6 +1319,13 @@ impl Ga10xGsp {
         unsafe { nv_rs_firmware_release(handle) };
         res
     }
+    pub(crate) fn booted_driver_version(&self) -> &'static [u8] {
+        match self.release {
+            nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
+            _ => b"580.178.04",
+        }
+    }
+
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
@@ -3017,16 +3024,6 @@ impl Ga10xGsp {
                     self.running = false;
                     self.dump(b"GSP_INIT_DONE reported an error\0");
                     return Err(EIO);
-                }
-                {
-                    let booted_ver = match self.release {
-                        nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => {
-                            &b"580.196.07"[..]
-                        }
-                        _ => &b"580.178.04"[..],
-                    };
-                    let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
-                    nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
                 }
             }
             Err(e) => {

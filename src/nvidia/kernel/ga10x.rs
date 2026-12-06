@@ -1577,6 +1577,11 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
             slot.gpu.store(p, Ordering::Relaxed);
             slot.state.store(ACTIVE, Ordering::Release);
+            let booted_ver = unsafe { (*(*p).gsp).booted_driver_version() };
+            {
+                let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            }
             Ok(())
         }
         Err((e, dma_leaked, pending_hbm)) => {
