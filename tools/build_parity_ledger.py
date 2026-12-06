@@ -860,12 +860,19 @@ def audit_rm_classes() -> list[dict]:
     cdb_rs = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "providers" / "class_db.rs").read_text()
     entries = []
     seen: set[int] = set()
+    ENGINE_INVALID = 0xB33B1500
+    valid_classes: set[int] = set()
+    invalid_classes: list[tuple[int, int]] = []
     for m in re.finditer(r"\(\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*\)", cdb_gv100):
         cls = int(m.group(1), 16)
         eng = int(m.group(2), 16)
+        if cls == 0xFFFFFFFF or eng == ENGINE_INVALID:
+            invalid_classes.append((cls, eng))
+            continue
         if cls in seen:
             continue
         seen.add(cls)
+        valid_classes.add(cls)
         entries.append(
             {
                 "id": f"0x{cls:04x}",
@@ -875,6 +882,21 @@ def audit_rm_classes() -> list[dict]:
                 "rust_location": "src/nvidia/src/rmapi/providers/class_db_gv100.rs + class_db.rs",
                 "verification": "tools/check_rmapi_binary.py (gpu-slice3b) + cargo test rmapi::providers::class_db",
                 "note": f"GV100 580.178.04 class 0x{cls:04x} (eng=0x{eng:08x}) enumerated and served via 0x800292/0x800201",
+            }
+        )
+    for cls, eng in invalid_classes:
+        if cls in seen or cls in valid_classes:
+            continue
+        seen.add(cls)
+        entries.append(
+            {
+                "id": f"0x{cls:04x}",
+                "domain": "rm_classes",
+                "status": "INTENTIONALLY_EXCLUDED",
+                "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0x{eng:08x} ENGINE_INVALID)",
+                "rust_location": "src/nvidia/src/rmapi/providers/class_db.rs",
+                "verification": None,
+                "note": f"Filtered out by ENGINE_INVALID (0x{ENGINE_INVALID:08x}) in class_db::records, matching stock _nv030181rm",
             }
         )
     # Enumerate every additional per-architecture mapped class ID emitted by records_for_arch
@@ -1113,12 +1135,13 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
 
 
 def audit_uvm_620() -> list[dict]:
-    """Enumerate R620 UVM interface extensions in src/nvidia/src/uvm/interface_dispatch.rs."""
+    """Enumerate R620 UVM interface extensions across interface_dispatch.rs and uvm_bridge.c."""
     disp = (ROOT / "src" / "nvidia" / "src" / "uvm" / "interface_dispatch.rs").read_text()
+    bridge_c = (ROOT / "kernel-open" / "uvm_bridge" / "uvm_bridge.c").read_text()
     ops = [
         ("r620_uvm:AccessBitsBufAlloc", "nvUvmInterfaceAccessBitsBufAlloc", "access_bits_buf_alloc"),
         ("r620_uvm:AccessBitsBufFree", "nvUvmInterfaceAccessBitsBufFree", "access_bits_buf_free"),
-        ("r620_uvm:AccessBitsBufDump", "nvUvmInterfaceAccessBitsBufDump", "access_bits_buf_dump"),
+        ("r620_uvm:AccessBitsBufDump", "nvUvmInterfaceAccessBitsDump", "access_bits_buf_dump"),
         ("r620_uvm:RegisterUvmEvents", "nvUvmInterfaceRegisterUvmEvents", "register_uvm_events"),
         ("r620_uvm:DeRegisterUvmEvents", "nvUvmInterfaceDeRegisterUvmEvents", "deregister_uvm_events"),
     ]
@@ -1126,22 +1149,29 @@ def audit_uvm_620() -> list[dict]:
     for op_id, sym, fn_name in ops:
         m = re.search(rf"\bfn\s+{fn_name}\b[^{{]*\{{", disp)
         body = _extract_balanced_brace_body(disp, m.end() - 1) if m else None
+        mc = re.search(rf"\b(?:NV_STATUS|void)\s+{sym}\s*\([^)]*\)\s*\{{", bridge_c)
+        c_body = _extract_balanced_brace_body(bridge_c, mc.end() - 1) if mc else None
+        c_stub = c_body is None or "return NV_ERR_NOT_SUPPORTED;" in c_body
         if body is None:
             status = "MISSING"
             note = f"R620 UVM interface op {sym} missing"
-        elif "NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body:
+        elif "NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body or c_stub:
             status = "PARTIAL"
-            note = f"R620 UVM interface op {sym} validates handle/state but defers hardware ring dump (returns NOT_SUPPORTED)"
+            note = f"R620 UVM interface op {sym} has Rust slot/validation logic but uvm_bridge.c or ring dump still returns NV_ERR_NOT_SUPPORTED"
         else:
             status = "PORTED"
-            note = f"R620 UVM interface op {sym}"
+            note = f"R620 UVM interface op {sym} wired end-to-end in uvm_bridge.c + interface_dispatch.rs"
         entries.append(
             {
                 "id": op_id,
                 "domain": "uvm_ioctls_620",
                 "status": status,
                 "stock_evidence": f"R620 nvidia-uvm.ko interface ({sym})",
-                "rust_location": f"src/nvidia/src/uvm/interface_dispatch.rs::{fn_name}" if body is not None else None,
+                "rust_location": (
+                    f"src/nvidia/src/uvm/interface_dispatch.rs::{fn_name} + kernel-open/uvm_bridge/uvm_bridge.c"
+                    if body is not None
+                    else None
+                ),
                 "verification": "cargo test uvm::interface_dispatch" if status == "PORTED" else None,
                 "note": note,
             }
@@ -1171,6 +1201,15 @@ def audit_firmware_commands() -> list[dict]:
     for op_id, rel, needle, desc, verif in specs:
         p = ROOT / rel
         ok = p.exists() and needle in p.read_text(errors="ignore")
+        if op_id == "subsys:mig_capabilities":
+            rmapi_txt = p.read_text(errors="ignore") if p.exists() else ""
+            gpu_txt = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "gpu.rs").read_text(errors="ignore")
+            ok = (
+                "NV_RS_CAP_MINOR_MIG_CONFIG" in rmapi_txt
+                and "NV_RS_CAP_MINOR_MIG_MONITOR" in rmapi_txt
+                and "CMD_GPU_SET_MIG_MODE" in gpu_txt
+                and "CLASS_AMPERE_SMC_PARTITION_REF" in gpu_txt
+            )
         entries.append(
             {
                 "id": op_id,
@@ -1207,7 +1246,7 @@ def audit_subsystem_operations() -> list[dict]:
         ("subsys:thermal_sensor", "src/nvidia/src/rmapi/gpu.rs", "temp_celsius", "Live GPU thermal sensor readout (NV_THERM_I2CS_SENSOR_00)", "cargo test rmapi::gpu_tests"),
         ("subsys:clock_vbios_p0_vf", "src/nvidia/src/rmapi/nvml_ctrl.rs", "pub fn read_prom_vbios_p0_clocks", "Per-board PROM VBIOS P0/Boost/CUDA_MAX clock ratings & VF", "cargo test rmapi::nvml_ctrl"),
         ("subsys:fb_geometry_discovery", "src/nvidia/src/rmapi/gpu.rs", "pub struct FbGeometry", "Live hardware FB bus-width, RAM type, FBP, LTC/LTS & L2 discovery", "cargo test rmapi::gpu_tests"),
-        ("subsys:mig_capabilities", "kernel-open/nvidia/rmapi_node.c", "fabric-imex-mgmt", "MIG config/monitor capability nodes & SMC admin session controls", "cargo test rmapi::gpu_tests"),
+        ("subsys:mig_capabilities", "kernel-open/nvidia/rmapi_node.c", "NV_RS_CAP_MINOR_MIG_MONITOR", "MIG config/monitor capability nodes & SMC partition/MIG controls", "cargo test rmapi::gpu_tests"),
         ("subsys:ecc_fbpa_and_poison", "src/nvidia/src/gpu/ecc_poison.rs", "pub ", "FBPA DRAM ECC counters, VBIOS ECC gate, and poison tracking", "cargo test gpu::ecc_poison"),
         ("subsys:nvlink_caps_and_ce", "src/nvidia/src/rmapi/gpu.rs", "active_nvlink_mask", "NVLink active link detection, caps/status, and CE PCE-LCE mapping", "cargo test rmapi::gpu_tests"),
     ]
@@ -1215,6 +1254,15 @@ def audit_subsystem_operations() -> list[dict]:
     for op_id, rel, needle, desc, verif in specs:
         p = ROOT / rel
         ok = p.exists() and needle in p.read_text(errors="ignore")
+        if op_id == "subsys:mig_capabilities":
+            rmapi_txt = p.read_text(errors="ignore") if p.exists() else ""
+            gpu_txt = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "gpu.rs").read_text(errors="ignore")
+            ok = (
+                "NV_RS_CAP_MINOR_MIG_CONFIG" in rmapi_txt
+                and "NV_RS_CAP_MINOR_MIG_MONITOR" in rmapi_txt
+                and "CMD_GPU_SET_MIG_MODE" in gpu_txt
+                and "CLASS_AMPERE_SMC_PARTITION_REF" in gpu_txt
+            )
         entries.append(
             {
                 "id": op_id,
